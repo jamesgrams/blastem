@@ -1,6 +1,6 @@
 /*
  Copyright 2013 Michael Pavone
- This file is part of BlastEm. 
+ This file is part of BlastEm.
  BlastEm is free software distributed under the terms of the GNU General Public License version 3 or greater. See COPYING for full license text.
 */
 #ifndef WAVE_H_
@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include "media_file.h"
 
 #pragma pack(push, 1)
 
@@ -32,11 +33,13 @@ typedef struct {
 	uint16_t       block_align;
 	uint16_t       bits_per_sample;
 	riff_sub_chunk data_header;
+	long           data_offset;
 } wave_header;
 
 #pragma pack(pop)
 
 int wave_init(FILE * f, uint32_t sample_rate, uint16_t bits_per_sample, uint16_t num_channels);
+uint8_t wave_read_header(media_file *f, wave_header *header);
 int wave_finalize(FILE * f);
 
 #endif //WAVE_H_

@@ -1,13 +1,66 @@
 UNAME=$(shell uname -s)
 UNAMEM=$(shell uname -m)
+LIBRETRO=1
 
 platform ?= unix
 
 ifeq ($(platform), emscripten)
 	platform = emscripten
-	ABI := x86_64
-	target = libblastem.so
+	ABI := emscripten
+	AR = emar
+#RetroArch links the archive straight into its executable. LTO bitcode members
+#would push the generated CPU cores through one whole-program LTO pass there,
+#so the archive carries plain wasm objects.
+	CORE_ARGS := NOLTO=1
+	target = libblastem.a
 	libname = blastem_libretro_emscripten.bc
+else ifneq (,$(findstring android,$(platform)))
+#Android, built the way libretro-infrastructure's android-make jobs drive it:
+#plain make with an NDK clang, one ABI per invocation. The 68K and Z80 JITs
+#want RWX memory, which is not something to count on under Android, so these
+#builds take the generated cores on every ABI - the same ones aarch64 gets.
+	OS :=Linux
+	ANDROID_API ?= 21
+	NDK_LLVM ?= $(ANDROID_NDK_LLVM)
+ifeq ($(platform),android-arm64)
+	ABI := aarch64
+	CC = $(NDK_LLVM)/bin/aarch64-linux-android$(ANDROID_API)-clang
+else ifeq ($(platform),android-x86_64)
+	ABI := x86_64
+	CC = $(NDK_LLVM)/bin/x86_64-linux-android$(ANDROID_API)-clang
+else ifeq ($(platform),android-x86)
+	ABI := i686
+	CC = $(NDK_LLVM)/bin/i686-linux-android$(ANDROID_API)-clang
+else
+	ABI := arm
+	CC = $(NDK_LLVM)/bin/armv7a-linux-androideabi$(ANDROID_API)-clang
+endif
+	CORE_ARGS := NEW_CORE=1
+	target = libblastem.so
+	libname = blastem_libretro_android.so
+else ifneq (,$(filter ios-arm64 tvos-arm64,$(platform)))
+#iOS and tvOS, built the way libretro-infrastructure's ios-arm64 and
+#tvos-arm64 jobs drive it: plain make with the host clang on an Apple Silicon
+#runner. The compiler is pointed at the device SDK here, as neither template
+#does it. Code signing forbids writable executable memory on both, so the
+#generated 68K/Z80 cores are the only ones there are - the same ones every
+#other arm64 build takes. 12.0 is the lowest deployment target whose binaries
+#the templates' vtool check accepts as IOS/TVOS.
+	OS :=Darwin
+	ABI := aarch64
+ifeq ($(platform),ios-arm64)
+	APPLE_SDK := iphoneos
+	APPLE_TARGET := arm64-apple-ios12.0
+	target = libblastem.dylib
+	libname = blastem_libretro_ios.dylib
+else
+	APPLE_SDK := appletvos
+	APPLE_TARGET := arm64-apple-tvos12.0
+	target = libblastem.dylib
+	libname = blastem_libretro_tvos.dylib
+endif
+	CC := $(shell xcrun --sdk $(APPLE_SDK) -f clang) -target $(APPLE_TARGET) -isysroot $(shell xcrun --sdk $(APPLE_SDK) --show-sdk-path)
+	CORE_ARGS := APPLE_EMBEDDED=1
 else ifeq ($(MSYSTEM),MINGW64)
 	platform = win
 	OS :=Windows
@@ -26,15 +79,65 @@ else ifneq ($(findstring Darwin,$(UNAME)),)
 	platform = osx
 	OS :=Darwin
 	CC ?=gcc
+#Apple Silicon: the JIT is x86-only, so an arm64 build has to come out as
+#CPU=aarch64, which is what selects the generated 68K/Z80 cores. The buildbot
+#names the architecture in LIBRETRO_APPLE_PLATFORM (arm64-apple-macos10.15);
+#outside CI there is nothing to name it but the machine the build runs on.
+ifneq (,$(findstring arm64,$(LIBRETRO_APPLE_PLATFORM)))
+	ABI := aarch64
+else ifneq (,$(findstring x86_64,$(LIBRETRO_APPLE_PLATFORM)))
 	ABI := x86_64
+else ifneq (,$(filter arm64 aarch64,$(UNAMEM)))
+	ABI := aarch64
+else
+	ABI := x86_64
+endif
 	target = libblastem.dylib
 	libname = blastem_libretro.dylib
+else ifneq ($(findstring Haiku,$(UNAME)),)
+	platform = haiku
+	OS :=Haiku
+ifeq ($(UNAMEM),x86_64)
+	ABI :=x86_64
+	CC ?=gcc
+else
+	ABI :=i686
+	CC :=gcc-x86
+endif
+	target = libblastem.so
+	libname = blastem_libretro.so
 else
 	platform = linux
 	OS :=Linux
 	CC ?=gcc
+#A cross build (webOS, dingux, miyoo, ...) runs on an x86_64 host with a cross
+#compiler, so the CPU to build for is the one the compiler targets rather than
+#the one uname reports. Everything that is not x86 picks the generated 68K/Z80
+#cores, which is what makes those targets buildable at all.
+	CC_MACHINE := $(shell $(CC) -dumpmachine 2>/dev/null)
 ifeq ($(ARCH),x86)
 	ABI := i686
+else ifneq (,$(findstring aarch64,$(CC_MACHINE)))
+	ABI := aarch64
+else ifneq (,$(findstring arm,$(CC_MACHINE)))
+	ABI := arm
+else ifneq (,$(findstring mips,$(CC_MACHINE)))
+	ABI := mips
+else ifneq (,$(findstring i686,$(CC_MACHINE)))
+	ABI := i686
+else ifneq (,$(findstring i386,$(CC_MACHINE)))
+	ABI := i686
+else ifneq (,$(findstring x86_64,$(CC_MACHINE)))
+	ABI := x86_64
+else ifneq (,$(CC_MACHINE))
+#Anything else the compiler names - riscv64, ppc64le, loongarch64 - is its own
+#CPU, which the main Makefile takes to mean the generated cores. Falling back
+#to x86_64 here is what put -m64 on a RISC-V build (issue #43).
+	ABI := $(firstword $(subst -, ,$(CC_MACHINE)))
+else ifneq (,$(filter aarch64 arm64,$(UNAMEM)))
+	ABI := aarch64
+else ifneq (,$(UNAMEM))
+	ABI := $(UNAMEM)
 else
 	ABI := x86_64
 endif
@@ -42,10 +145,15 @@ endif
 	libname = blastem_libretro.so
 endif
 
-
+# webOS
+ifneq (,$(or $(findstring webos,$(CROSS_COMPILE)),$(findstring starfish,$(CROSS_COMPILE))))
+	ifneq (,$(findstring aarch64,$(CROSS_COMPILE)))
+		ABI := aarch64
+	endif
+endif
 
 core: $(OBJ)
-	make $(target) OS=$(OS) CC=$(CC) CPU=$(ABI)
+	$(MAKE) $(target) OS=$(OS) CC="$(CC)" AR="$(AR)" CPU=$(ABI) LIBRETRO=$(LIBRETRO) $(CORE_ARGS)
 	cp -v $(target) $(libname)
 
 install: $(libname)
